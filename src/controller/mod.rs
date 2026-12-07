@@ -10,6 +10,7 @@ pub mod graph;
 pub mod io;
 pub mod query;
 pub mod result;
+pub mod mlp_score;
 pub mod retrieve;
 pub mod count_query;
 pub mod mode;

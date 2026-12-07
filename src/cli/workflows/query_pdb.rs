@@ -25,6 +25,7 @@ use crate::controller::expand::{IndexExpansion, ToleranceConfig};
 use crate::controller::query::{index_matching_substitutions, make_query_map, parse_threshold_string, resolve_query_substitutions};
 use crate::controller::substitution::SubstitutionScheme;
 use crate::controller::count_query::count_query;
+use crate::controller::mlp_score::{best_per_structure, MlpScorer};
 use crate::controller::result::{
     convert_structure_query_result_to_match_query_results, format_residue_matches,
     sort_and_print_match_query_result, sort_and_print_structure_query_result, StructureResult
@@ -98,6 +99,16 @@ filtering options:
  --hausdorff <FLOAT>              Maximum Hausdorff distance cutoff (max nearest-neighbour distance) [no limit]
  --drmsd <FLOAT>                  Maximum dRMSD cutoff. Superposition-free, so tolerant of hinged motifs [no limit]
  --top <INT>                      Limit output to top N structures based on IDF score [all]
+ --evalue <FLOAT>                 Maximum MLP-score E-value: matches (per-match) or structures by their
+                                  best match (per-structure) above it are dropped [no limit]
+
+MLP-score:
+ --mlp-model <DIR>                Directory with folddisco_mlp_v1.txt and folddisco_evalue_v1.txt to use
+                                  instead of the built-in model [built-in]
+                                  Every match of 2-32 residues gets mlp_score (learned score, higher is better)
+                                  and e_value (expected chance matches per query at least as high). Both use the
+                                  query's whole hit list, so --top or filters that drop structures before matching
+                                  change them; NA with --skip-match
 
 display options:
  --header                         Print header in output
@@ -105,22 +116,25 @@ display options:
  --per-structure                  Print output per structure
  --per-match                      Print output per match. Not working with --skip-match
  --format-output <KEYS>           Comma-separated column names to output
-                                  - Per-match: qid, tid, nid, db_key, node_count, idf, coverage_idf, match_score, rmsd,
-                                    matching_residues, u_matrix, t_vector, matching_coordinates, query_residues,
-                                    tm_score, gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance, drmsd,
-                                    max_dist_deviation
+                                  - Per-match: qid, tid, nid, db_key, node_count, idf, coverage_idf, match_score, mlp_score,
+                                    e_value, rmsd, matching_residues, u_matrix, t_vector, matching_coordinates,
+                                    query_residues, tm_score, gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance,
+                                    drmsd, max_dist_deviation
                                   - Per-structure: qid, tid, nid, db_key, total_match_count, node_count, edge_count, idf, nres,
-                                    plddt, max_node_cov, min_rmsd, min_drmsd, structure_score, matching_residues, query_residues
+                                    plddt, max_node_cov, min_rmsd, min_drmsd, structure_score, mlp_score (best match),
+                                    e_value (best match), matching_residues, query_residues
                                   - Example: --format-output tid,idf,rmsd,tm_score
  --sort-by <KEYS>                 Comma-separated sort keys with optional :asc or :desc
                                   [per-match match_score:desc,rmsd:asc; per-structure structure_score:desc,min_rmsd:asc]
-                                  - Per-match: match_score (idf x coverage^2 x tm_score), node_count, idf,
-                                    coverage_idf (idf x matched fraction), rmsd, tm_score,
+                                  - Per-match: match_score (idf x coverage^2 x tm_score), mlp_score, e_value, node_count,
+                                    idf, coverage_idf (idf x matched fraction), rmsd, tm_score,
                                     gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance,
                                     drmsd, max_dist_deviation
-                                  - Per-structure: structure_score (matched^2 x sqrt(idf) / (1 + rmsd)), max_node_count,
-                                    node_count, idf, min_rmsd, min_drmsd, total_match_count, edge_count, nres, plddt
-                                  - Example: --sort-by tm_score,rmsd or --sort-by idf:desc
+                                  - Per-structure: structure_score (matched^2 x sqrt(idf) / (1 + rmsd)), mlp_score, e_value,
+                                    max_node_count, node_count, idf, min_rmsd, min_drmsd, total_match_count, edge_count,
+                                    nres, plddt
+                                  - NA values sort last
+                                  - Example: --sort-by tm_score,rmsd or --sort-by idf:desc or --sort-by mlp_score
  --chain-sep                      Always write residues as CHAIN_RESIDUE (A_21). Otherwise `_` is used only
                                   for multi-character or numeric chains. -q accepts both
  --skip-ca-match                  Print matching residues before C-alpha distance check
@@ -184,6 +198,9 @@ folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco 
 
 # Only confident, full matches (>= 80% of the query residues within 1 A)
 folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --confident
+
+# Rank matches by MLP-score and keep those with E-value <= 0.01
+folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --sort-by mlp_score --evalue 0.01
 
 # Novelty evidence for designed motifs, one row per design
 folddisco query -q designs.txt -i index/pdb_folddisco -t 6 --novelty-mode --header
@@ -249,6 +266,7 @@ pub fn query_pdb(env: AppArgs) {
             chamfer_distance_cutoff,
             hausdorff_distance_cutoff,
             drmsd_cutoff,
+            evalue_cutoff,
             top_n,
             web_mode,
             sampling_count,
@@ -269,6 +287,7 @@ pub fn query_pdb(env: AppArgs) {
             novelty_mode,
             novelty_coverage_threshold,
             novelty_rmsd_threshold,
+            mlp_model,
             verbose,
             help: _,
         } => {
@@ -466,6 +485,37 @@ pub fn query_pdb(env: AppArgs) {
             // #[cfg(not(feature = "foldcomp"))]
             // let using_foldcomp = false;
 
+            // MLP-score model and its E-value null; loaded once, shared by all queries.
+            // Matches only exist with residue matching, so --skip-match needs no model.
+            let scorer: Option<MlpScorer> = if skip_match {
+                if evalue_cutoff < f64::MAX {
+                    print_log_msg(WARN, "--evalue needs residue matching; ignored with --skip-match");
+                }
+                None
+            } else {
+                match MlpScorer::load(mlp_model.as_deref()) {
+                    Ok(scorer) => {
+                        if verbose {
+                            print_log_msg(INFO, &format!(
+                                "MLP-score model: {}",
+                                mlp_model.as_deref().unwrap_or("built-in")
+                            ));
+                        }
+                        Some(scorer)
+                    }
+                    Err(e) => {
+                        print_log_msg(FAIL, &format!("Failed to load MLP-score model: {}", e));
+                        std::process::exit(1);
+                    }
+                }
+            };
+            if scorer.is_some() && top_n != usize::MAX && verbose {
+                print_log_msg(WARN, &format!(
+                    "--top {} keeps structures before matching; mlp_score and e_value use only their matches",
+                    top_n
+                ));
+            }
+
             queries.into_par_iter().for_each(|(pdb_path, query_string, output_path)| {
                 let (query_structure, _) = read_compact_structure(&pdb_path).expect(
                     &log_msg(FAIL, &format!("Failed to read structure: {}", &pdb_path))
@@ -632,9 +682,10 @@ pub fn query_pdb(env: AppArgs) {
                 }
                 let mut queried_from_indices = query_count_vec;
                 drop(query_residues);
-                let evalue_cutoff = f64::MAX; // Currently not used
                 let match_filter= MatchFilter::new(
-                    connected_node_count, connected_node_ratio, idf_score_cutoff, evalue_cutoff,
+                    // E-value is checked below instead: MatchFilter would also drop unscored
+                    // matches (NaN E-value) when no --evalue is given
+                    connected_node_count, connected_node_ratio, idf_score_cutoff, f64::MAX,
                     rmsd_cutoff, tm_score_cutoff, gdt_ts_cutoff, gdt_ha_cutoff,
                     chamfer_distance_cutoff, hausdorff_distance_cutoff, drmsd_cutoff,
                     residue_count,
@@ -646,7 +697,15 @@ pub fn query_pdb(env: AppArgs) {
                             &queried_from_indices, skip_ca_match, 
                             total_structures as usize, residue_count
                         );
+                        // Scored over the whole hit list, before match filters
+                        if let Some(scorer) = scorer.as_ref() {
+                            scorer.score_matches(&mut match_results, residue_count);
+                        }
                         match_results.retain(|(_, v)| match_filter.filter(v));
+                        if evalue_cutoff < f64::MAX {
+                            // NaN (unscored) fails the comparison and is dropped
+                            match_results.retain(|(_, v)| v.evalue <= evalue_cutoff);
+                        }
                         if novelty_mode {
                             // Highest residue coverage wins, lower RMSD breaks ties
                             let best = match_results.iter().map(|(_, v)| v).max_by(
@@ -676,7 +735,14 @@ pub fn query_pdb(env: AppArgs) {
                             &queried_from_indices, skip_ca_match, 
                             total_structures as usize, residue_count
                         );
+                        if let Some(scorer) = scorer.as_ref() {
+                            scorer.score_matches(&mut match_results, residue_count);
+                        }
                         match_results.retain(|(_, v)| match_filter.filter(v));
+                        if evalue_cutoff < f64::MAX {
+                            // NaN (unscored) fails the comparison and is dropped
+                            match_results.retain(|(_, v)| v.evalue <= evalue_cutoff);
+                        }
                         // Web output always includes superposition
                         sort_and_print_match_query_result(
                             &mut match_results, MAX_NUM_LINES_FOR_WEB,
@@ -686,6 +752,29 @@ pub fn query_pdb(env: AppArgs) {
                         );
                     }
                     QueryMode::PerStructure | QueryMode::SkipMatch => {
+                        // Best MLP-score / smallest E-value over each structure's matches, scored
+                        // as in per-match mode. The match list borrows the structures, so it lives
+                        // only inside this block.
+                        if let Some(scorer) = scorer.as_ref() {
+                            let best = {
+                                let mut match_results = convert_structure_query_result_to_match_query_results(
+                                    &queried_from_indices, skip_ca_match,
+                                    total_structures as usize, residue_count
+                                );
+                                scorer.score_matches(&mut match_results, residue_count);
+                                best_per_structure(&match_results)
+                            };
+                            for (k, v) in queried_from_indices.iter_mut() {
+                                if let Some(&(mlp_score, evalue)) = best.get(k) {
+                                    v.best_mlp_score = mlp_score;
+                                    v.min_evalue = evalue;
+                                }
+                            }
+                            if evalue_cutoff < f64::MAX {
+                                // NaN (no scored match) fails the comparison and is dropped too
+                                queried_from_indices.retain(|(_, v)| v.min_evalue <= evalue_cutoff);
+                            }
+                        }
                         if novelty_mode {
                             // Without matching, IDF breaks coverage ties instead of RMSD
                             let best = queried_from_indices.iter().map(|(_, v)| v).max_by(|a, b| if skip_match {
@@ -935,6 +1024,7 @@ mod tests {
             chamfer_distance_cutoff: 0.0,
             hausdorff_distance_cutoff: 0.0,
             drmsd_cutoff: 0.0,
+            evalue_cutoff: f64::MAX,
             top_n: 1000,
             web_mode: false,
             sampling_count: None,
@@ -955,6 +1045,7 @@ mod tests {
             novelty_mode: false,
             novelty_coverage_threshold: NOVELTY_COVERAGE,
             novelty_rmsd_threshold: NOVELTY_RMSD,
+            mlp_model: None,
             verbose: true,
             help: false,
         };
@@ -998,6 +1089,7 @@ mod tests {
                 chamfer_distance_cutoff: 0.0,
                 hausdorff_distance_cutoff: 0.0,
                 drmsd_cutoff: 0.0,
+                evalue_cutoff: f64::MAX,
                 top_n: 1000,
                 web_mode: false,
                 sampling_count: None,
@@ -1017,6 +1109,7 @@ mod tests {
                 novelty_mode: false,
                 novelty_coverage_threshold: NOVELTY_COVERAGE,
                 novelty_rmsd_threshold: NOVELTY_RMSD,
+                mlp_model: None,
                 verbose: true,
                 partial_fit: false,
                 help: false,
@@ -1061,6 +1154,7 @@ mod tests {
             chamfer_distance_cutoff: 0.0,
             hausdorff_distance_cutoff: 0.0,
             drmsd_cutoff: 0.0,
+            evalue_cutoff: f64::MAX,
             top_n: 1000,
             web_mode: false,
             sampling_count: None,
@@ -1081,6 +1175,7 @@ mod tests {
             novelty_mode: false,
             novelty_coverage_threshold: NOVELTY_COVERAGE,
             novelty_rmsd_threshold: NOVELTY_RMSD,
+            mlp_model: None,
             verbose: true,
             help: false,
         };

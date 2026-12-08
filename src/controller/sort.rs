@@ -118,7 +118,14 @@ impl SortKey {
 
     /// Compare two MatchResults by this key; NaN sorts last
     pub fn compare(&self, a: &MatchResult, b: &MatchResult, order: SortOrder) -> Ordering {
-        compare_nan_last(self.extract_value(a), self.extract_value(b), order)
+        let primary = compare_nan_last(self.extract_value(a), self.extract_value(b), order);
+        if *self == Self::MlpScore && primary == Ordering::Equal {
+            // the printed MLP-score is a sigmoid that reaches 1.0 (f32) for the top hits; the E-value
+            // comes from the raw logit, so it keeps their order (smaller E = higher logit)
+            let rev = if order == SortOrder::Desc { SortOrder::Asc } else { SortOrder::Desc };
+            return compare_nan_last(a.evalue, b.evalue, rev);
+        }
+        primary
     }
 }
 
@@ -382,7 +389,13 @@ impl StructureSortKey {
 
     /// Compare two StructureResults by this key; NaN sorts last
     pub fn compare(&self, a: &StructureResult, b: &StructureResult, order: SortOrder) -> Ordering {
-        compare_nan_last(self.extract_value(a), self.extract_value(b), order)
+        let primary = compare_nan_last(self.extract_value(a), self.extract_value(b), order);
+        if *self == Self::MlpScore && primary == Ordering::Equal {
+            // tied best MLP-scores (sigmoid at 1.0): the smallest E-value keeps the logit order
+            let rev = if order == SortOrder::Desc { SortOrder::Asc } else { SortOrder::Desc };
+            return compare_nan_last(a.min_evalue, b.min_evalue, rev);
+        }
+        primary
     }
 }
 
@@ -700,6 +713,26 @@ mod tests {
         assert_eq!(strategy.compare(&result_b, &result_a), Ordering::Less); // 1.0 comes before 3.0
         assert_eq!(strategy.compare(&result_c, &result_b), Ordering::Greater); // NaN still last
         println!("Passed MLP-score tests.");
+
+        // MLP-score tied at 1.0 (saturated sigmoid): the smaller E-value ranks first
+        let mut top_a = MatchResult { tid: "topA", nid: 4, db_key: 4, node_count: 10, idf: 5.0,
+            matching_residues: vec![], rmsd: 0.1, mlp_score: 1.0, evalue: 1e-12,
+            u_matrix: [[0.0; 3]; 3], t_matrix: [0.0; 3], matching_coordinates: vec![],
+            metrics: StructureSimilarityMetrics { tm_score: 0.9, gdt_ts: 0.8, gdt_ha: 0.4,
+                chamfer_distance: 1.2, hausdorff_distance: 2.5, drmsd: 0.3, max_dist_deviation: 0.6 } };
+        let top_b = MatchResult { tid: "topB", nid: 5, db_key: 5, node_count: 10, idf: 5.0,
+            matching_residues: vec![], rmsd: 0.1, mlp_score: 1.0, evalue: 1e-20,
+            u_matrix: [[0.0; 3]; 3], t_matrix: [0.0; 3], matching_coordinates: vec![],
+            metrics: StructureSimilarityMetrics { tm_score: 0.9, gdt_ts: 0.8, gdt_ha: 0.4,
+                chamfer_distance: 1.2, hausdorff_distance: 2.5, drmsd: 0.3, max_dist_deviation: 0.6 } };
+        let strategy = MatchSortStrategy::from_str("mlp_score").unwrap();
+        assert_eq!(strategy.compare(&top_b, &top_a), Ordering::Less); // E 1e-20 before 1e-12
+        let strategy = MatchSortStrategy::from_str("mlp_score:asc").unwrap();
+        assert_eq!(strategy.compare(&top_a, &top_b), Ordering::Less); // ascending: reversed
+        top_a.evalue = f64::NAN;
+        let strategy = MatchSortStrategy::from_str("mlp_score").unwrap();
+        assert_eq!(strategy.compare(&top_a, &top_b), Ordering::Greater); // NaN E last
+        println!("Passed MLP-score tie tests.");
 
         // E-value (asc): NaN last
         let strategy = MatchSortStrategy::from_str("e_value").unwrap();

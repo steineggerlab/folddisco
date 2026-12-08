@@ -290,13 +290,24 @@ pub fn compute_features(inputs: &[MatchInput], query_len: usize) -> Vec<[f32; N_
     let (li_mean, li_sd) = mean_sd(&li);
     let idf_max = idf.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let li_max = li.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    // percentile of IDF: stable ascending order, rank / (n - 1)
+    // percentile of IDF: ascending rank / (n - 1). Tied IDFs (often thousands of hits) share
+    // their average rank, so a hit's score does not depend on the arbitrary order of the hit
+    // list. Training ranked ties by file order; the average is that rank's expected value.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| idf[a].partial_cmp(&idf[b]).unwrap_or(std::cmp::Ordering::Equal));
     let mut pct = vec![0f64; n];
     let denom = ((n as f64) - 1.0).max(1.0);
-    for (rank, &i) in order.iter().enumerate() {
-        pct[i] = rank as f64 / denom;
+    let mut start = 0;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && idf[order[end]] == idf[order[start]] {
+            end += 1;
+        }
+        let avg_rank = (start + end - 1) as f64 / 2.0;
+        for &i in &order[start..end] {
+            pct[i] = avg_rank / denom;
+        }
+        start = end;
     }
     let lq = (query_len.max(1)) as f64;
     let log_nhits = (n as f64).ln_1p();
@@ -395,6 +406,28 @@ pub fn best_per_structure(matches: &[(usize, MatchResult)]) -> HashMap<usize, (f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tied IDFs share their average rank, so the hit order does not change any score
+    #[test]
+    fn scores_do_not_depend_on_hit_order() {
+        let m = |idf: f64, tm: f64| MatchInput { nodes: 3.0, idf, rmsd: 0.5, tm };
+        let hits = vec![m(5.0, 0.9), m(1.5, 0.3), m(1.5, 0.6), m(1.5, 0.4), m(3.0, 0.7), m(1.5, 0.2)];
+        let f = compute_features(&hits, 3);
+        // the four tied hits (ranks 0..3) all get rank 1.5 of 5
+        for i in [1, 2, 3, 5] {
+            assert!((f[i][1] - 0.3).abs() < 1e-6, "idf_pct {}", f[i][1]);
+        }
+        let scorer = MlpScorer::load(None).unwrap();
+        let a = scorer.score_inputs(&hits, 3);
+        let mut rev = hits.clone();
+        rev.reverse();
+        let mut b = scorer.score_inputs(&rev, 3);
+        b.reverse();
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.0, y.0);
+            assert_eq!(x.1, y.1);
+        }
+    }
 
     /// Printed MLP-score is the sigmoid of the logit; unscored stays NaN
     #[test]

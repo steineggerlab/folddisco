@@ -255,10 +255,16 @@ pub fn retrieval_wrapper_for_foldcompdb(
                     query_indices_scanned.push(i);
                     retrieved_indices_scanned.push(retrieved_index);
                     retrieved_indices_scanned_set.insert(retrieved_index);
-                } else {
-                    // Rare: replace the previous entry
-                    if let Some(prev_pos) = retrieved_indices_scanned.iter().position(|&x| x == retrieved_index) {
-                        res_vec[prev_pos] = None;
+                } else if let Some(prev_pos) = retrieved_indices_scanned.iter().position(|&x| x == retrieved_index) {
+                    if query_indices_scanned[prev_pos] == i {
+                        // The same query residue named again keeps its match
+                        res_vec.push(Some((chain, res_ind)));
+                    } else {
+                        // Rescued for an earlier query residue: the hash match takes it over.
+                        // res_vec also holds unmatched slots, so its position is found by residue
+                        if let Some(slot) = res_vec.iter().position(|m| *m == Some((chain, res_ind))) {
+                            res_vec[slot] = None;
+                        }
                         res_vec.push(Some((chain, res_ind)));
                         query_indices_scanned.remove(prev_pos);
                         retrieved_indices_scanned.remove(prev_pos);
@@ -426,10 +432,16 @@ pub fn retrieval_wrapper(
                     query_indices_scanned.push(i);
                     retrieved_indices_scanned.push(retrieved_index);
                     retrieved_indices_scanned_set.insert(retrieved_index);
-                } else {
-                    // Rare: replace the previous entry
-                    if let Some(prev_pos) = retrieved_indices_scanned.iter().position(|&x| x == retrieved_index) {
-                        res_vec[prev_pos] = None;
+                } else if let Some(prev_pos) = retrieved_indices_scanned.iter().position(|&x| x == retrieved_index) {
+                    if query_indices_scanned[prev_pos] == i {
+                        // The same query residue named again keeps its match
+                        res_vec.push(Some((chain, res_ind)));
+                    } else {
+                        // Rescued for an earlier query residue: the hash match takes it over.
+                        // res_vec also holds unmatched slots, so its position is found by residue
+                        if let Some(slot) = res_vec.iter().position(|m| *m == Some((chain, res_ind))) {
+                            res_vec[slot] = None;
+                        }
                         res_vec.push(Some((chain, res_ind)));
                         query_indices_scanned.remove(prev_pos);
                         retrieved_indices_scanned.remove(prev_pos);
@@ -972,6 +984,29 @@ mod tests {
                 assert!(ca.calc_distance(&expected) < 1e-4, "{}{} CA out of order", chain.as_str(), res);
             }
         }
+    }
+
+    #[test]
+    fn rescued_residue_goes_to_its_hash_match() {
+        // C214 and B45 are both Ser: C214 is rescued with A288, which B45 then matches by hash
+        let query_path = String::from("data/serine_peptidases/4cha.pdb");
+        let target_path = String::from("data/serine_peptidases/1ju3.pdb");
+        let compact = read_structure_from_path(&query_path).unwrap().to_compact();
+        let (residues, subs) = parse_query_string("C204,C214,B53,B60,B45,C211,C197", ChainId::from_byte(b'A'));
+        let (query_map, query_indices, aa_dist_map) = make_query_map(
+            &query_path, &residues, HashType::PDBTrRosetta, 16, 4, &None,
+            &ToleranceConfig::default_query(), &subs, 20.0, false, &None, 1000.0,
+        );
+        let hashes: Vec<GeometricHash> = query_map.keys().cloned().collect();
+        let (_, processed, _, _, _) = retrieval_wrapper(
+            &target_path, 2, &hashes, HashType::PDBTrRosetta, 16, 4, &None, 20.0,
+            &query_map, &compact, &query_indices, &aa_dist_map, 1.0, false,
+        );
+        let rows: Vec<String> = processed.iter().map(|(res_vec, ..)| res_vec.iter().map(|m| match m {
+            Some((chain, res)) => res_index_to_char(chain, *res),
+            None => "_".to_string(),
+        }).collect::<Vec<_>>().join(",")).collect();
+        assert!(rows.iter().any(|row| row == "_,_,_,A262,A288,_,A411"), "{:?}", rows);
     }
 
     #[test]

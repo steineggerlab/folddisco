@@ -47,6 +47,10 @@ pub struct StructureResult<'a> {
     pub min_rmsd_with_max_match: f32,
     /// Lowest superposition-free deformation among the best matches
     pub min_drmsd_with_max_match: f32,
+    /// Highest MLP-score among the structure's matches (NaN if none was scored)
+    pub best_mlp_score: f32,
+    /// Smallest MLP-score E-value among the structure's matches (NaN if none was scored)
+    pub min_evalue: f64,
 }
 
 impl<'a> StructureResult<'a> {
@@ -78,6 +82,8 @@ impl<'a> StructureResult<'a> {
             max_matching_node_count: 0,
             min_rmsd_with_max_match: 0.0,
             min_drmsd_with_max_match: 0.0,
+            best_mlp_score: f32::NAN,
+            min_evalue: f64::NAN,
         }
     }
 
@@ -124,7 +130,7 @@ impl<'a> fmt::Display for StructureResult<'a> {
             ).collect::<Vec<String>>().join(";")
         };
         write!(
-            f, "{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}\t{}\t{}", 
+            f, "{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}\t{}\t{}",
             self.tid, self.idf, self.total_match_count, self.node_count, self.edge_count,
             self.max_matching_node_count, self.min_rmsd_with_max_match,
             self.nres, self.plddt, matching_residues_str, self.db_key
@@ -147,6 +153,10 @@ pub struct MatchResult<'a> {
     pub idf: f32,
     pub matching_residues: Vec<ResidueMatch>,
     pub rmsd: f32,
+    /// MLP-score (folddisco-NN probability, 0-1; the E-value uses the raw logit); NaN until `MlpScorer::score_matches` fills it,
+    /// and for matches it does not score (outside 2..=32 residues, no TM-score)
+    pub mlp_score: f32,
+    /// E-value of the MLP-score: expected chance hits per query with at least this score
     pub evalue: f64,
     pub u_matrix: [[f32; 3]; 3],
     pub t_matrix: [f32; 3],
@@ -175,10 +185,12 @@ impl<'a> MatchResult<'a> {
         self.idf * coverage * coverage * tm_score
     }
 
+    /// MLP-score and E-value start as NaN: they need the query's whole hit list and are filled
+    /// by `MlpScorer::score_matches`. `_index_size` and `_query_length` fed the old IDF fit.
     pub fn new(
         tid: &'a str, nid: usize, avg_idf: f32, matching_residues: Vec<ResidueMatch>, rmsd: f32,
-        u_matrix: [[f32; 3]; 3], t_matrix: [f32; 3], matching_coordinates: Vec<Coordinate>, db_key: usize, 
-        index_size: usize, query_length: usize,
+        u_matrix: [[f32; 3]; 3], t_matrix: [f32; 3], matching_coordinates: Vec<Coordinate>, db_key: usize,
+        _index_size: usize, _query_length: usize,
         metrics: StructureSimilarityMetrics,
     ) -> Self {
         let node_count = matching_residues.iter().map(|x| {
@@ -188,8 +200,6 @@ impl<'a> MatchResult<'a> {
             }
         }).sum();
 
-        let evalue =  evalue_fitting(avg_idf, index_size as f32,query_length as f32);
-        
         Self {
             tid,
             nid,
@@ -198,14 +208,15 @@ impl<'a> MatchResult<'a> {
             idf: avg_idf,
             matching_residues,
             rmsd,
-            evalue,
+            mlp_score: f32::NAN,
+            evalue: f64::NAN,
             u_matrix,
             t_matrix,
             matching_coordinates,
             metrics,
         }
     }
-    
+
     /// Legacy TSV line; `superpose` adds U, T and Ca coordinates.
     pub fn to_string(&self, superpose: bool) -> String {
         let matching_residues = format_residue_matches(&self.matching_residues, false);
@@ -270,6 +281,8 @@ fn build_structure_result_columns<'a>(
         Column::new("max_node_cov", "Max node coverage", |r: &StructureResult| (r.max_matching_node_count as u64).into()),
         Column::new("min_rmsd", "Min RMSD", |r: &StructureResult| Value::Float(r.min_rmsd_with_max_match, DEFAULT_FLOAT_PRECISION)),
         Column::new("structure_score", "matched^2 x sqrt(IDF) / (1 + RMSD)", |r: &StructureResult| Value::Float(r.structure_score(), DEFAULT_FLOAT_PRECISION)),
+        Column::new("mlp_score", "Best MLP-score (0-1) of the structure's matches", |r: &StructureResult| Value::Float(r.best_mlp_score, DEFAULT_FLOAT_PRECISION)),
+        Column::new("e_value", "Smallest MLP-score E-value of the structure's matches", |r: &StructureResult| Value::ScientificFloat(r.min_evalue, 4)),
         Column::new("min_drmsd", "Min dRMSD", |r: &StructureResult| Value::Float(r.min_drmsd_with_max_match, DEFAULT_FLOAT_PRECISION)),
         Column::new("matching_residues", "Matching residues with RMSD", move |r: &StructureResult| {
             if r.matching_residues_processed.is_empty() {
@@ -299,8 +312,9 @@ fn build_match_result_columns<'a>(
         Column::new("idf", "IDF score", |r: &MatchResult| Value::Float(r.idf, DEFAULT_FLOAT_PRECISION)),
         Column::new("coverage_idf", "IDF x matched residue fraction", |r: &MatchResult| Value::Float(r.coverage_idf(), DEFAULT_FLOAT_PRECISION)),
         Column::new("match_score", "IDF x coverage^2 x TM-score", |r: &MatchResult| Value::Float(r.match_score(), DEFAULT_FLOAT_PRECISION)),
+        Column::new("mlp_score", "MLP-score (folddisco-NN probability, 0-1)", |r: &MatchResult| Value::Float(r.mlp_score, DEFAULT_FLOAT_PRECISION)),
         Column::new("rmsd", "RMSD", |r: &MatchResult| Value::Float(r.rmsd, DEFAULT_FLOAT_PRECISION)),
-        Column::new("e_value", "E-value", |r: &MatchResult| Value::ScientificFloat(r.evalue, 4)),
+        Column::new("e_value", "E-value of the MLP-score", |r: &MatchResult| Value::ScientificFloat(r.evalue, 4)),
         Column::new("u_matrix", "Rotation matrix", |r: &MatchResult| Value::Float3DMatrix(r.u_matrix, DEFAULT_FLOAT_PRECISION, ",")),
         Column::new("t_vector", "Translation vector", |r: &MatchResult| Value::Float3DVector(r.t_matrix, DEFAULT_FLOAT_PRECISION, ",")),
         Column::new("matching_residues", "Matching residues", move |r: &MatchResult| {
@@ -336,6 +350,8 @@ pub const STRUCTURE_RESULT_DEFAULT_COLUMNS: &[&str] = &[
     "edge_count",
     "max_node_cov",
     "min_rmsd",
+    "mlp_score",
+    "e_value",
     "nres",
     "plddt",
     "matching_residues",
@@ -367,12 +383,13 @@ pub const MATCH_RESULT_DEFAULT_COLUMNS: &[&str] = &[
     "node_count",
     "idf",
     "rmsd",
-    //"e_value",
+    "mlp_score",
+    "e_value",
     "matching_residues",
     "query_residues",
 ];
 
-/// Column keys for MatchResult output with superpose/web mode
+/// Column keys for MatchResult output with superpose/web mode (unchanged: the web view parses it)
 pub const MATCH_RESULT_SUPERPOSE_COLUMNS: &[&str] = &[
     "tid",
     "node_count",
@@ -388,8 +405,9 @@ pub const MATCH_RESULT_SUPERPOSE_COLUMNS: &[&str] = &[
 
 
 
-/// E-value from IDF score `x`, index size `m` and query length `l`.
-/// Unvalidated fit; not shown in default output.
+/// Legacy E-value fit from the IDF score `x`, index size `m` and query length `l`.
+/// Unvalidated and no longer used: `e_value` is now the E-value of the MLP-score
+/// (controller::mlp_score). Kept for reference.
 pub fn evalue_fitting(x: f32, m: f32, l: f32) -> f64 {
     let x_d = x as f64;
     let m_d = m as f64;
@@ -397,10 +415,10 @@ pub fn evalue_fitting(x: f32, m: f32, l: f32) -> f64 {
 
     let mu = 4.2161 * (l_d * 0.0489).exp() + 3.6661;
     let lam = 0.2894 * (l_d * -0.0762).exp() + 0.0316;
-    
-    let ref_db_size = 10546.0; 
+
+    let ref_db_size = 10546.0;
     let search_space_ref = ref_db_size;
-    
+
     let k_val = (lam * mu).exp() / search_space_ref;
     let real_search_space = m_d;
     let e_val_raw = k_val * real_search_space * l_d * (-lam * x_d).exp();
@@ -437,7 +455,7 @@ pub fn match_result_superpose_formatter<'a>(
 
 /// Sort structure results and write them as TSV to `output_path` (stdout if empty).
 pub fn sort_and_print_structure_query_result(
-    results: &mut Vec<(usize, StructureResult)>, 
+    results: &mut Vec<(usize, StructureResult)>,
     output_path: &str, qid: &str, query_residues: &str, columns: Option<&[&str]>, header: bool, verbose: bool,
     sort_strategy: StructureSortStrategy, chain_sep: bool,
 ) {
@@ -485,7 +503,7 @@ pub fn sort_and_print_structure_query_result(
 
 /// Sort match results, keep `top_n`, and write them as TSV to `output_path` (stdout if empty).
 pub fn sort_and_print_match_query_result(
-    results: &mut Vec<(usize, MatchResult)>, top_n: usize, 
+    results: &mut Vec<(usize, MatchResult)>, top_n: usize,
     output_path: &str, qid: &str, query_residues: &str, columns: Option<&[&str]>, superpose: bool, header: bool, verbose: bool,
     sort_strategy: MatchSortStrategy, chain_sep: bool,
 ) {
@@ -573,6 +591,13 @@ mod default_score_tests {
         assert!((half.coverage_idf() - 5.0).abs() < 1e-5);
         // A worse superposition ranks below an equal-coverage match
         assert!(match_result(4, 4, 10.0, 0.9).match_score() > full.match_score());
+    }
+
+    /// MLP-score and E-value are unset until the query's hit list is scored.
+    #[test]
+    fn mlp_score_starts_unset() {
+        let m = match_result(4, 4, 10.0, 0.5);
+        assert!(m.mlp_score.is_nan() && m.evalue.is_nan());
     }
 
     /// The default per-structure score: matched^2 x sqrt(IDF) / (1 + RMSD).

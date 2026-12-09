@@ -50,7 +50,7 @@ pub enum AppArgs {
         confident: bool,              // preset that keeps only full, low-RMSD matches
         aa_subst: Option<String>,     // substitution scheme applied to every residue
         // Structure-level filters
-        total_match_count: usize, 
+        total_match_count: usize,
         covered_node_count: usize,
         covered_node_ratio: f32,
         max_matching_node_count: usize,
@@ -69,6 +69,8 @@ pub enum AppArgs {
         chamfer_distance_cutoff: f32,
         hausdorff_distance_cutoff: f32,
         drmsd_cutoff: f32,
+        // Maximum MLP-score E-value (matches; structures by their best match); f64::MAX = off
+        evalue_cutoff: f64,
         top_n: usize,
         web_mode: bool,
         // Hash sampling
@@ -92,6 +94,8 @@ pub enum AppArgs {
         novelty_mode: bool,
         novelty_coverage_threshold: f32,
         novelty_rmsd_threshold: f32,
+        // Directory with folddisco_mlp_v1.txt + folddisco_evalue_v1.txt; None = built-in model
+        mlp_model: Option<String>,
         verbose: bool,
         help: bool,
     },
@@ -117,7 +121,7 @@ pub enum AppArgs {
         header_neutral: bool,
     },
     Analyze {
-        // Required 
+        // Required
         index_path: Option<String>,
         // Optional
         pdb_container: Option<String>,

@@ -81,6 +81,8 @@ fn parse_arg() -> Result<AppArgs, Box<dyn std::error::Error>> {
             chamfer_distance_cutoff: args.value_from_str("--chamfer").unwrap_or(0.0),
             hausdorff_distance_cutoff: args.value_from_str("--hausdorff").unwrap_or(0.0),
             drmsd_cutoff: args.value_from_str("--drmsd").unwrap_or(0.0),
+            // MLP-score E-value cutoff; off unless given
+            evalue_cutoff: args.opt_value_from_str("--evalue")?.unwrap_or(f64::MAX),
             top_n: args.value_from_str("--top").unwrap_or(usize::MAX),
             web_mode: args.contains("--web"), // Web mode for output
             // Hash sampling and scoring
@@ -103,6 +105,8 @@ fn parse_arg() -> Result<AppArgs, Box<dyn std::error::Error>> {
             novelty_mode: args.contains("--novelty-mode"),
             novelty_coverage_threshold: args.opt_value_from_str("--novelty-coverage")?.unwrap_or(query_pdb::NOVELTY_COVERAGE),
             novelty_rmsd_threshold: args.opt_value_from_str("--novelty-rmsd")?.unwrap_or(query_pdb::NOVELTY_RMSD),
+            // MLP-score model directory; built-in model unless given
+            mlp_model: args.opt_value_from_str("--mlp-model")?,
             verbose: args.contains(["-v", "--verbose"]),
             help: args.contains(["-h", "--help"]),
         }),
